@@ -27,7 +27,7 @@ import com.qualcomm.robotcore.util.ElapsedTime;
  *   Right stick X       turn
  *   Right trigger       intake in
  *   Left trigger        intake out
- *   Hold right bumper   shooter on
+ *   Hold right bumper   shooter on, held at SHOOTER_TARGET_RPM
  *   Tap B               feeder on, tap B again to turn it off
  *   Hold left bumper    feeder backward while held (clear a jam)
  *   Tap A               open the gate, tap A again to close it
@@ -40,8 +40,17 @@ public class AstroTeleop extends OpMode {
 
     // ---------- Tuning values. Change these first. ----------
 
-    // Shooter power, 0 to 1. Raise it if shots fall short, lower it if they go long.
-    static final double SHOOTER_POWER = 1.0;
+    // Shooter speed to hold, in RPM. Raise it if shots fall short, lower it if they go long.
+    static final double SHOOTER_TARGET_RPM = 1500;
+    // "READY" shows on the Driver Station when the speed is within this many RPM of the target.
+    static final double SHOOTER_READY_RANGE = 75;
+    // How the shooter holds its speed. We do this here instead of with setVelocity() because our
+    // encoder counts backward compared to the motor, which makes setVelocity() run at full power.
+    static final double SHOOTER_F = 1.0 / 6000;  // base power per RPM of target (6000 = motor max RPM)
+    static final double SHOOTER_P = 0.0006;      // extra power per RPM too slow. Lower it if the speed surges.
+    static final double SHOOTER_I = 0.0006;      // slow correction for friction and a draining battery
+    // Encoder ticks per turn of the shooter motor. 28 is for the bare 6000 RPM goBILDA motor.
+    static final double SHOOTER_TICKS_PER_REV = 28.0;
 
     static final double FEEDER_POWER = 1.0;
     static final double FEEDER_UNJAM_POWER = -0.6;
@@ -88,6 +97,14 @@ public class AstroTeleop extends OpMode {
     private boolean feederOn = false;
     private boolean bWasPressed = false;
 
+    // Shooter speed control.
+    private final ElapsedTime shooterLoopTimer = new ElapsedTime(); // time since the last loop
+    private final ElapsedTime shooterOnTimer = new ElapsedTime();   // time since the shooter turned on
+    private boolean shooterWasOn = false;
+    private boolean shooterEncoderProblem = false;
+    private double shooterCorrection = 0;
+    private double shooterPower = 0;
+
     // Kept as fields so telemetry can show them.
     private double leftFrontPower, rightFrontPower, leftBackPower, rightBackPower;
     private double intakePower, feederPower;
@@ -124,12 +141,20 @@ public class AstroTeleop extends OpMode {
         // FLOAT so the flywheel coasts down instead of slamming to a stop.
         shooter.setDirection(SHOOTER_DIRECTION);
         shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
-        // Plain power control. Our shooter encoder counts backward, so we don't use it.
+        // Our own speed control in updateShooter() sets the power, so the hub's is off.
         shooter.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
 
         gate.setDirection(GATE_DIRECTION);
         gate.setPower(0);   // gate does not move on INIT
 
+        telemetry.addData("Status", "Initialized");
+        telemetry.update();
+    }
+
+    // Runs after INIT and before play, so the RPM shows then too.
+    @Override
+    public void init_loop() {
+        telemetry.addData("Shooter RPM", "%.0f", shooterRpm());
         telemetry.addData("Status", "Initialized");
         telemetry.update();
     }
@@ -141,10 +166,17 @@ public class AstroTeleop extends OpMode {
         intakePower = gamepad1.right_trigger - gamepad1.left_trigger;
         intake.setPower(intakePower);
 
-        shootAndFeed();
+        double rpm = shooterRpm();
+        updateShooter(rpm);
+        updateFeeder();
         updateGate();
 
-        telemetry.addData("Shooter", "%.2f", gamepad1.right_bumper ? SHOOTER_POWER : 0.0);
+        boolean ready = gamepad1.right_bumper && Math.abs(SHOOTER_TARGET_RPM - rpm) < SHOOTER_READY_RANGE;
+        telemetry.addData("Shooter RPM", "%.0f / %.0f  %s", rpm, SHOOTER_TARGET_RPM, ready ? "READY" : "");
+        telemetry.addData("Shooter power", "%.2f", shooterPower);
+        if (shooterEncoderProblem) {
+            telemetry.addData("WARNING", "no shooter RPM reading, check the encoder cable");
+        }
         telemetry.addData("Gate", "%s  (open %.2f s, close %.2f s)", gateOpen ? "OPEN" : "CLOSED",
                 gateOpenTime, gateCloseTime);
         telemetry.addData("Feeder", "%s (%.2f)", feederOn ? "ON" : "OFF", feederPower);
@@ -162,9 +194,52 @@ public class AstroTeleop extends OpMode {
         gate.setPower(0);
     }
 
-    void shootAndFeed() {
-        shooter.setPower(gamepad1.right_bumper ? SHOOTER_POWER : 0);
+    // Shooter speed in RPM. Always positive, because our encoder counts backward.
+    double shooterRpm() {
+        return Math.abs(shooter.getVelocity()) / SHOOTER_TICKS_PER_REV * 60.0;
+    }
 
+    // Holds the shooter at SHOOTER_TARGET_RPM while right bumper is held.
+    void updateShooter(double rpm) {
+        double dt = shooterLoopTimer.seconds();
+        shooterLoopTimer.reset();
+
+        if (!gamepad1.right_bumper) {
+            shooterWasOn = false;
+            shooterPower = 0;
+            shooter.setPower(0);
+            return;
+        }
+        if (!shooterWasOn) {
+            shooterWasOn = true;
+            shooterEncoderProblem = false;
+            shooterCorrection = 0;
+            shooterOnTimer.reset();
+        }
+
+        // On for a second with no speed reading: the encoder cable is out or the wheel is stuck.
+        // Fall back to the base power so it can't run away to full speed.
+        if (shooterOnTimer.seconds() > 1.0 && rpm < 100) {
+            shooterEncoderProblem = true;
+        }
+
+        double basePower = SHOOTER_F * SHOOTER_TARGET_RPM;
+        if (shooterEncoderProblem) {
+            shooterPower = basePower;
+        } else {
+            double error = SHOOTER_TARGET_RPM - rpm;
+            // Only build up the slow correction near the target, so it doesn't overshoot on spin-up.
+            if (Math.abs(error) < 300) {
+                shooterCorrection += SHOOTER_I * error * dt;
+                shooterCorrection = Math.max(-0.2, Math.min(0.2, shooterCorrection));
+            }
+            shooterPower = basePower + SHOOTER_P * error + shooterCorrection;
+        }
+        shooterPower = Math.max(0, Math.min(1, shooterPower));
+        shooter.setPower(shooterPower);
+    }
+
+    void updateFeeder() {
         // Only act on the moment B goes down, so holding B doesn't flip the feeder every loop.
         if (gamepad1.b && !bWasPressed) {
             feederOn = !feederOn;
